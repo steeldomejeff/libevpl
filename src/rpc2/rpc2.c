@@ -79,7 +79,9 @@ struct evpl_rpc2_request {
     uint32_t                              proc;
     uint32_t                              rdma_credits;
     uint16_t                              pending_reads;
+    int                                   read_status; /* first failure of a call chunk read */
     uint8_t                               dbg_reply_sent; /* RNR diag: 1 once reply SENT */
+    uint8_t                               conn_ref;  /* counted in conn->server_requests */
     struct evpl_bind                     *bind;
     struct evpl_rpc2_conn                *conn;
     struct evpl_rpc2_thread              *thread;
@@ -276,7 +278,9 @@ evpl_rpc2_request_alloc(struct evpl_rpc2_thread *thread)
     request->metric                      = NULL;
     request->rdma_credits                = 1;
     request->dbg_reply_sent              = 0;
+    request->conn_ref                    = 0;
     request->pending_reads               = 0;
+    request->read_status                 = 0;
     request->read_chunk.niov             = 0;
     request->read_chunk.length           = 0;
     request->write_chunk.niov            = 0;
@@ -300,6 +304,8 @@ evpl_rpc2_request_alloc(struct evpl_rpc2_thread *thread)
      * this recycled request -- the application must re-arm per-call. */
     request->encoding.reply_capture_cb      = NULL;
     request->encoding.reply_capture_private = NULL;
+    request->encoding.request_end_cb        = NULL;
+    request->encoding.request_end_private   = NULL;
 
     return request;
 } /* evpl_rpc2_request_alloc */
@@ -311,12 +317,33 @@ evpl_rpc2_request_free(
 {
     struct evpl *evpl = thread->evpl;
 
+    /* Tell the application this request is over, before anything it may have
+     * put in the request's dbuf is released.  Every way a request ends comes
+     * through here, so this is the one place that cannot be bypassed. */
+    if (request->encoding.request_end_cb) {
+        evpl_rpc2_request_end_cb_t end_cb = request->encoding.request_end_cb;
+
+        request->encoding.request_end_cb = NULL;
+        end_cb(request->encoding.request_end_private);
+    }
+
     /* Drop the in-flight count for whichever role (server/client) claimed
      * this request at allocation.  Centralized here so every teardown path
      * -- reply sent, reply received, connection error -- balances the inc. */
     if (request->m_inflight) {
         prometheus_gauge_add(request->m_inflight, -1);
         request->m_inflight = NULL;
+    }
+
+    /* The last request of a connection that has already disconnected frees
+     * it (see evpl_rpc2_conn.server_requests). */
+    if (request->conn_ref) {
+        struct evpl_rpc2_conn *conn = request->conn;
+
+        request->conn_ref = 0;
+        if (--conn->server_requests == 0 && conn->closed) {
+            evpl_free(conn);
+        }
     }
 
     evpl_iovecs_release_internal(evpl, request->read_chunk.iov, request->read_chunk.niov);
@@ -900,6 +927,17 @@ evpl_rpc2_send_reply(
                 request->encoding.reply_capture_private);
         }
 
+        /* The peer this call came from has disconnected while it executed.
+         * The capture above still ran -- a replay cache owes the answer to the
+         * client's retransmit on its next connection -- but there is nobody
+         * to send it to here, and the bind it would go out through is gone
+         * with the connection. */
+        if (unlikely(request->conn->closed)) {
+            evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
+            evpl_rpc2_request_free(request->thread, request);
+            return 0;
+        }
+
         /* Integrity service (krb5i): reframe the proc results as
          * rpc_gss_integ_data before the RPC header is prepended.  Non-RDMA
          * only (GSS over RDMA is not a supported transport).  On failure we
@@ -948,6 +986,12 @@ evpl_rpc2_send_reply(
         /* MSG_DENIED / AUTH_ERROR: error_stat carries the auth_stat. */
         rpc_reply.body.rbody.rreply.stat = AUTH_ERROR;
         rpc_reply.body.rbody.rreply.auth = error_stat;
+    }
+
+    if (unlikely(request->conn->closed)) {
+        evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
+        evpl_rpc2_request_free(request->thread, request);
+        return 0;
     }
 
     rpc_len         = marshall_length_rpc_msg(&rpc_reply);
@@ -3196,9 +3240,43 @@ evpl_rpc2_read_segment_callback(
     struct evpl_rpc2_request       *request = ctx->request;
     const struct authsys_parms     *authsys;
 
-    evpl_rpc2_abort_if(status, "Failed to read rdma segment");
+    /* A read of the Requester's chunk can fail.  A region that is not, or no
+     * longer, registered, or a length past its end, is a Remote Access Error
+     * (RFC 8166 sec 4.5.3); a connection lost while the read is in flight
+     * fails it too.  The handle is untrusted input, so neither says anything
+     * about the server. */
+    if (unlikely(status) && !request->read_status) {
+        request->read_status = status;
+    }
 
     request->pending_reads--;
+
+    if (request->pending_reads == 0 && unlikely(request->read_status)) {
+        /* Every read is back, so nothing still refers to this request.  The
+         * call's arguments are incomplete and it is not executed; RFC 8166
+         * sec 4.5.3: answer ERR_CHUNK, "no RPC-level reply is possible for
+         * that XID".  The same section notes such errors are typically fatal
+         * to the connection: on a real RC queue pair it is already in error
+         * and the answer is never delivered, so only send it on a connection
+         * that is not on its way out.  conn->closed is tested first so the
+         * bind is never touched once the connection has gone. */
+        if (!request->conn->closed && !evpl_bind_is_closing(request->bind)) {
+            evpl_rpc2_debug("rpc2 could not read the call chunk of xid %u "
+                            "(status %d); ERR_CHUNK",
+                            request->xid, request->read_status);
+
+            evpl_rpc2_send_rdma_error(request->thread->evpl, request->bind,
+                                      request->xid, request->rdma_credits,
+                                      ERR_CHUNK);
+        } else {
+            evpl_rpc2_debug("rpc2 could not read the call chunk of xid %u "
+                            "(status %d) on a closing connection",
+                            request->xid, request->read_status);
+        }
+
+        evpl_rpc2_request_free(request->thread, request);
+        return;
+    }
 
     if (request->pending_reads == 0) {
         /* authsys is stored right after the ctx in msg->dbuf */
@@ -3686,7 +3764,9 @@ evpl_rpc2_recv_msg(
             request->m_inflight = thread->m_inflight[EVPL_RPC2_ROLE_SERVER];
             prometheus_gauge_add(request->m_inflight, 1);
 
-            request->conn         = rpc2_conn;
+            request->conn     = rpc2_conn;
+            request->conn_ref = 1;
+            rpc2_conn->server_requests++;
             request->bind         = bind;
             request->xid          = deny_xid;
             request->encoding.xid = deny_xid;
@@ -3747,7 +3827,9 @@ evpl_rpc2_recv_msg(
             request->m_inflight = thread->m_inflight[EVPL_RPC2_ROLE_SERVER];
             prometheus_gauge_add(request->m_inflight, 1);
 
-            request->conn         = rpc2_conn;
+            request->conn     = rpc2_conn;
+            request->conn_ref = 1;
+            rpc2_conn->server_requests++;
             request->bind         = bind;
             request->xid          = rpc_msg.xid;
             request->encoding.xid = request->xid;
@@ -3823,76 +3905,6 @@ evpl_rpc2_recv_msg(
                 request->rdma_credits = rdma_msg.rdma_credit ? rdma_msg.rdma_credit : 1;
 
                 if (rdma_msg.rdma_body.proc == RDMA_MSG) {
-
-                    read_list = rdma_msg.rdma_body.rdma_msg.rdma_reads;
-
-                    if (read_list) {
-                        request->read_chunk.xdr_position = read_list->entry.position - rc;
-                    }
-
-                    while (read_list) {
-                        request->read_chunk.length += read_list->entry.target.length;
-
-                        read_list = read_list->next;
-                    }
-
-                    request->read_chunk.iov = xdr_dbuf_alloc_space(sizeof(*request->read_chunk.iov), &msg->dbuf);
-
-                    evpl_rpc2_abort_if(request->read_chunk.iov == NULL, "Failed to allocate read chunk iovec");
-
-                    request->read_chunk.niov = evpl_iovec_alloc(evpl, request->read_chunk.length, 4096, 1, 0,
-                                                                request->read_chunk.iov);
-
-                    read_list = rdma_msg.rdma_body.rdma_msg.rdma_reads;
-
-                    segment_offset = 0;
-
-                    while (read_list) {
-                        /* Allocate context for RDMA read callback */
-                        struct evpl_rpc2_rdma_read_ctx *ctx;
-                        size_t                          ctx_size = sizeof(*ctx);
-
-                        /* If AUTH_SYS, allocate space for authsys after ctx */
-                        if (flavor == AUTH_SYS) {
-                            ctx_size += sizeof(struct authsys_parms);
-                        }
-
-                        ctx = xdr_dbuf_alloc_space(ctx_size, &msg->dbuf);
-                        evpl_rpc2_abort_if(ctx == NULL, "Failed to allocate rdma read ctx");
-
-                        ctx->request        = request;
-                        ctx->req_iov        = req_iov;
-                        ctx->req_niov       = req_niov;
-                        ctx->request_length = request_length;
-                        ctx->flavor         = flavor;
-
-                        /* Copy authsys right after ctx if needed */
-                        if (flavor == AUTH_SYS && authsys) {
-                            struct authsys_parms *ctx_authsys = (struct authsys_parms *) (ctx + 1);
-                            *ctx_authsys = *authsys;
-                        }
-
-                        segment_iov = xdr_dbuf_alloc_space(sizeof(*segment_iov), &msg->dbuf);
-
-                        evpl_rpc2_abort_if(segment_iov == NULL, "Failed to allocate segment iovec");
-
-                        evpl_iovec_clone_segment(segment_iov, request->read_chunk.iov, segment_offset,
-                                                 read_list->entry.target.length);
-
-                        evpl_rdma_read(evpl, request->bind,
-                                       read_list->entry.target.handle, read_list->entry.target.offset,
-                                       segment_iov, 1,
-                                       evpl_rpc2_read_segment_callback, ctx);
-
-                        /* evpl_rdma_read takes its own clone, so release our reference */
-                        evpl_iovec_release_internal(evpl, segment_iov);
-
-                        request->pending_reads++;
-
-                        segment_offset += read_list->entry.target.length;
-
-                        read_list = read_list->next;
-                    }
 
                     write_list = rdma_msg.rdma_body.rdma_msg.rdma_writes;
 
@@ -4012,6 +4024,83 @@ evpl_rpc2_recv_msg(
             }
 
             request->metric = server_binding ? server_binding->metrics[i][request->proc] : NULL;
+
+            /* Read the call's chunk only now that the call is known to be one
+             * we will run.  A reject above answers and frees the request at
+             * once, so reads issued before it would complete on a freed
+             * request. */
+            if (rdma && rdma_msg.rdma_body.proc == RDMA_MSG &&
+                rdma_msg.rdma_body.rdma_msg.rdma_reads) {
+                read_list = rdma_msg.rdma_body.rdma_msg.rdma_reads;
+
+                if (read_list) {
+                    request->read_chunk.xdr_position = read_list->entry.position - rc;
+                }
+
+                while (read_list) {
+                    request->read_chunk.length += read_list->entry.target.length;
+
+                    read_list = read_list->next;
+                }
+
+                request->read_chunk.iov = xdr_dbuf_alloc_space(sizeof(*request->read_chunk.iov), &msg->dbuf);
+
+                evpl_rpc2_abort_if(request->read_chunk.iov == NULL, "Failed to allocate read chunk iovec");
+
+                request->read_chunk.niov = evpl_iovec_alloc(evpl, request->read_chunk.length, 4096, 1, 0,
+                                                            request->read_chunk.iov);
+
+                read_list = rdma_msg.rdma_body.rdma_msg.rdma_reads;
+
+                segment_offset = 0;
+
+                while (read_list) {
+                    /* Allocate context for RDMA read callback */
+                    struct evpl_rpc2_rdma_read_ctx *ctx;
+                    size_t                          ctx_size = sizeof(*ctx);
+
+                    /* If AUTH_SYS, allocate space for authsys after ctx */
+                    if (flavor == AUTH_SYS) {
+                        ctx_size += sizeof(struct authsys_parms);
+                    }
+
+                    ctx = xdr_dbuf_alloc_space(ctx_size, &msg->dbuf);
+                    evpl_rpc2_abort_if(ctx == NULL, "Failed to allocate rdma read ctx");
+
+                    ctx->request        = request;
+                    ctx->req_iov        = req_iov;
+                    ctx->req_niov       = req_niov;
+                    ctx->request_length = request_length;
+                    ctx->flavor         = flavor;
+
+                    /* Copy authsys right after ctx if needed */
+                    if (flavor == AUTH_SYS && authsys) {
+                        struct authsys_parms *ctx_authsys = (struct authsys_parms *) (ctx + 1);
+                        *ctx_authsys = *authsys;
+                    }
+
+                    segment_iov = xdr_dbuf_alloc_space(sizeof(*segment_iov), &msg->dbuf);
+
+                    evpl_rpc2_abort_if(segment_iov == NULL, "Failed to allocate segment iovec");
+
+                    evpl_iovec_clone_segment(segment_iov, request->read_chunk.iov, segment_offset,
+                                             read_list->entry.target.length);
+
+                    evpl_rdma_read(evpl, request->bind,
+                                   read_list->entry.target.handle, read_list->entry.target.offset,
+                                   segment_iov, 1,
+                                   evpl_rpc2_read_segment_callback, ctx);
+
+                    /* evpl_rdma_read takes its own clone, so release our reference */
+                    evpl_iovec_release_internal(evpl, segment_iov);
+
+                    request->pending_reads++;
+
+                    segment_offset += read_list->entry.target.length;
+
+                    read_list = read_list->next;
+                }
+            }
 
             if (request->pending_reads == 0) {
                 evpl_rpc2_server_handle_request(request, req_iov, req_niov, request_length, authsys, flavor);
@@ -4154,7 +4243,12 @@ evpl_rpc2_event(
             evpl_rpc2_reasm_reset(evpl, rpc2_conn);
             /* Tear down any RPCSEC_GSS contexts established on this conn. */
             evpl_rpc2_gss_conn_cleanup(rpc2_conn->thread, rpc2_conn);
-            evpl_free(rpc2_conn);
+            /* Calls still executing hold the connection; the last of them to
+             * end frees it (evpl_rpc2_request_free). */
+            rpc2_conn->closed = 1;
+            if (rpc2_conn->server_requests == 0) {
+                evpl_free(rpc2_conn);
+            }
             break;
         case EVPL_NOTIFY_RECV_MSG:
 
@@ -5054,3 +5148,19 @@ evpl_rpc2_conn_set_next_xid(
 {
     conn->next_xid = xid;
 } /* evpl_rpc2_conn_set_next_xid */
+
+SYMBOL_EXPORT void
+evpl_rpc2_discard_request(
+    struct evpl               *evpl,
+    struct evpl_rpc2_encoding *encoding)
+{
+    struct evpl_rpc2_request *request = evpl_rpc2_request_from_encoding(encoding);
+
+    evpl_rpc2_abort_if(request->thread->evpl != evpl,
+                       "rpc2 request discarded off the thread that received it");
+
+    /* The same teardown a sent reply ends in (evpl_rpc2_dispatch_reply), minus
+     * the send: chunks, message, dbuf and verifier go back, and the in-flight
+     * gauge is balanced. */
+    evpl_rpc2_request_free(request->thread, request);
+} /* evpl_rpc2_discard_request */
