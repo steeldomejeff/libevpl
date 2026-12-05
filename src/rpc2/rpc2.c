@@ -32,6 +32,15 @@
 
 #include "rpc2/rpc2_cursor.h"
 
+/* The public struct evpl_rpc2_conn grows only at its end: consumers built
+ * against an earlier header read these fields at these offsets (LP64). */
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(struct evpl_rpc2_conn, server_requests) == 180 &&
+               offsetof(struct evpl_rpc2_conn, state) == 184 &&
+               offsetof(struct evpl_rpc2_conn, reads_waiting) == 212,
+               "struct evpl_rpc2_conn offsets changed");
+#endif /* if UINTPTR_MAX == UINT64_MAX */
+
 /* Roles for the evpl_rpc2_queue_depth gauge: a request is in flight on the
  * server (CALL received, reply not yet sent) or the client (CALL sent,
  * reply not yet received).  Each rpc2 thread keeps one gauge instance per
@@ -81,7 +90,9 @@ struct evpl_rpc2_request {
     uint16_t                              pending_reads;
     int                                   read_status; /* first failure of a call chunk read */
     uint8_t                               dbg_reply_sent; /* RNR diag: 1 once reply SENT */
-    uint8_t                               conn_ref;  /* counted in conn->server_requests */
+    uint8_t                               conn_ref;  /* on conn->request_list */
+    struct evpl_rpc2_request             *conn_prev; /* conn->request_list list */
+    struct evpl_rpc2_request             *conn_next;
     struct evpl_bind                     *bind;
     struct evpl_rpc2_conn                *conn;
     struct evpl_rpc2_thread              *thread;
@@ -208,6 +219,19 @@ struct evpl_rpc2_thread {
     struct evpl_rpc2_program           **programs;
     int                                  nprograms;
     struct evpl_rpc2_conn               *conns;
+
+    /* Connections that have disconnected with server requests still
+    * outstanding (CLOSING).  They have left `conns`, but the thread cannot be
+    * freed while any is here: each request points at the thread. */
+    struct evpl_rpc2_conn               *closing;
+
+    /* Set while evpl_rpc2_thread_destroy drains.  The last request of a
+     * CLOSING connection can end inside a callback of the very pass of the
+     * event loop that then waits, so it arms drain_wake, which makes the drain
+     * loop run once more and see the empty list instead of sleeping until the
+     * next event or the deadline. */
+    int                                  draining;
+    struct evpl_deferral                 drain_wake;
     evpl_rpc2_notify_callback_t          notify_callback;
     void                                *private_data;
     struct evpl_rpc2_msg                *free_msg;
@@ -215,6 +239,20 @@ struct evpl_rpc2_thread {
     struct evpl_rpc2_server_binding     *servers;
     xdr_dbuf                            *client_dbuf;
     int                                  id;
+
+    /* The thread that created this rpc2 thread and runs its event loop.
+     * Nothing about a connection or a request is atomic or locked, so every
+     * connection and request on this thread belongs to that one thread.  The
+     * APIs that act on a connection or a request assert they are called there
+     * (evpl_rpc2_assert_owner).  evpl_rpc2_client_connect,
+     * evpl_rpc2_server_attach, evpl_rpc2_server_detach,
+     * evpl_rpc2_thread_destroy and the two address getters touch the same
+     * state and are owner-thread-only too, but are not checked.  Init records
+     * both owner_thread and the current SPDK thread (NULL when the loop is not
+     * an SPDK thread); the comparison uses the SPDK thread when there is one
+     * and the pthread otherwise. */
+    evpl_thread_id_t                     owner_thread;
+    void                                *owner_spdk;
     struct prometheus_gauge_series      *m_inflight_series[EVPL_RPC2_NUM_ROLES];
     struct prometheus_gauge_instance    *m_inflight[EVPL_RPC2_NUM_ROLES];
 
@@ -227,6 +265,52 @@ struct evpl_rpc2_thread {
     const struct evpl_rpc2_gss_provider *gss_provider;
     void                                *gss_provider_arg;
 };
+
+static inline int
+evpl_rpc2_on_owner_thread(const struct evpl_rpc2_thread *thread)
+{
+    void *spdk = evpl_current_spdk_thread();
+
+    if (thread->owner_spdk) {
+        return spdk == thread->owner_spdk;
+    }
+
+    return spdk == NULL &&
+           evpl_thread_equal(evpl_current_thread(), thread->owner_thread);
+} /* evpl_rpc2_on_owner_thread */
+
+/*
+ * Abort, in every build, if `api` is running off the thread that owns
+ * `thread`.  A cross-thread call is a memory-corruption bug and must fail where
+ * it happens, so this is evpl_abort and is never compiled out.  `evpl` is the
+ * evpl the caller passed, or NULL for an API that takes none; passing the
+ * wrong one is the same bug.
+ */
+static inline void
+evpl_rpc2_assert_owner(
+    const struct evpl_rpc2_thread *thread,
+    const struct evpl             *evpl,
+    const char                    *api)
+{
+    if (unlikely(!evpl_rpc2_on_owner_thread(thread))) {
+        if (thread->owner_spdk) {
+            evpl_rpc2_abort("%s called off the owner thread "
+                            "(owner spdk thread %p, caller spdk thread %p)",
+                            api, thread->owner_spdk,
+                            evpl_current_spdk_thread());
+        }
+        evpl_rpc2_abort("%s called off the owner thread "
+                        "(owner %lu, caller %lu)",
+                        api,
+                        (unsigned long) (uintptr_t) thread->owner_thread,
+                        (unsigned long) (uintptr_t) evpl_current_thread());
+    }
+
+    if (unlikely(evpl && evpl != thread->evpl)) {
+        evpl_rpc2_abort("%s called with an evpl that does not own the "
+                        "connection", api);
+    }
+} /* evpl_rpc2_assert_owner */
 
 static struct evpl_rpc2_msg *
 evpl_rpc2_msg_alloc(struct evpl_rpc2_thread *thread)
@@ -341,16 +425,24 @@ evpl_rpc2_request_free(
         request->m_inflight = NULL;
     }
 
-    /* The last request of a connection that has already disconnected frees
-     * it (see evpl_rpc2_conn.server_requests). */
+    /* The request leaves its connection's list.  The last one to leave a
+     * connection that has already disconnected frees it (see
+     * evpl_rpc2_conn.state). */
     if (request->conn_ref) {
         struct evpl_rpc2_conn *conn = request->conn;
 
         request->conn_ref = 0;
         conn->inflight--;
+        conn->server_requests--;
         conn->requests_done++;
-        if (--conn->server_requests == 0 && conn->closed) {
+        DL_DELETE2(conn->request_list, request, conn_prev, conn_next);
+        if (conn->server_requests == 0 &&
+            conn->state == EVPL_RPC2_CONN_CLOSING) {
+            DL_DELETE(thread->closing, conn);
             evpl_free(conn);
+            if (thread->draining) {
+                evpl_defer(evpl, &thread->drain_wake);
+            }
         }
     }
 
@@ -382,6 +474,20 @@ evpl_rpc2_request_free(
 
     LL_PREPEND(thread->free_requests, request);
 } /* evpl_rpc2_request_free */
+
+/* A server request joins its connection's list when its call is received
+ * (evpl_rpc2_recv_msg), also when the call is denied. */
+static inline void
+evpl_rpc2_conn_track_request(
+    struct evpl_rpc2_conn    *conn,
+    struct evpl_rpc2_request *request)
+{
+    request->conn     = conn;
+    request->conn_ref = 1;
+    conn->inflight++;
+    conn->server_requests++;
+    DL_APPEND2(conn->request_list, request, conn_prev, conn_next);
+} /* evpl_rpc2_conn_track_request */
 
 static FORCE_INLINE uint32_t
 rpc2_hton32(uint32_t value)
@@ -882,6 +988,8 @@ evpl_rpc2_send_reply(
     int                           final_reply_niov, final_reply_length;
     struct evpl_iovec             gss_wrapped_iov;
 
+    evpl_rpc2_assert_owner(request->conn->thread, evpl, "evpl_rpc2_send_reply");
+
     /* RNR diag: affirm exactly one reply SEND per request.  A second reply for
      * the same request would post a SEND the client reserved no receive for
      * (an RNR source independent of credits).  Abort to capture it definitively. */
@@ -942,9 +1050,18 @@ evpl_rpc2_send_reply(
         /* The peer this call came from has disconnected while it executed.
          * The capture above still ran -- a replay cache owes the answer to the
          * client's retransmit on its next connection -- but there is nobody
-         * to send it to here, and the bind it would go out through is gone
-         * with the connection. */
-        if (unlikely(request->conn->closed)) {
+         * to send it to here.  The bind it would go out through is gone with
+         * the connection, or closing: nothing may be queued on it then, least
+         * of all RDMA writes into the peer's chunks.  The connection state is
+         * tested first so the bind is never touched once the connection has
+         * gone.  evpl_bind_is_closing also covers a local evpl_finish, so a
+         * reply after one is dropped too; rpc2 itself never calls
+         * evpl_finish. */
+        if (unlikely(request->conn->state != EVPL_RPC2_CONN_OPEN ||
+                     evpl_bind_is_closing(request->bind))) {
+            evpl_rpc2_debug("rpc2 dropped the reply to xid %u: %s",
+                            request->xid,
+                            request->conn->state != EVPL_RPC2_CONN_OPEN ? "connection CLOSING" : "bind closing");
             evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
             evpl_rpc2_request_free(request->thread, request);
             return 0;
@@ -1000,7 +1117,12 @@ evpl_rpc2_send_reply(
         rpc_reply.body.rbody.rreply.auth = error_stat;
     }
 
-    if (unlikely(request->conn->closed)) {
+    /* As above: the peer is gone or the bind is closing. */
+    if (unlikely(request->conn->state != EVPL_RPC2_CONN_OPEN ||
+                 evpl_bind_is_closing(request->bind))) {
+        evpl_rpc2_debug("rpc2 dropped the reply to xid %u: %s",
+                        request->xid,
+                        request->conn->state != EVPL_RPC2_CONN_OPEN ? "connection CLOSING" : "bind closing");
         evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
         evpl_rpc2_request_free(request->thread, request);
         return 0;
@@ -1410,6 +1532,16 @@ struct evpl_rpc2_gss_client {
     uint32_t                             seq;
     uint8_t                              handle[EVPL_RPC2_GSS_MAX_HANDLE];
     uint32_t                             handle_len;
+
+    /* The rpc2 thread that owns the connection this context was created on,
+     * recorded at create and never cleared.  Destroy asserts the caller is on
+     * its owner thread through this pointer, not through conn.  The assert
+     * reads the thread's evpl and owner fields, so the context must be
+     * destroyed before the thread is.  Destroy still walks conn->pending_calls
+     * and, for an established context, sends through conn, so it does not
+     * survive a connection that has already been freed; that remains a known
+     * limit. */
+    const struct evpl_rpc2_thread       *thread;
 
     /* Live only while the handshake is in flight. */
     struct evpl_rpc2_program            *program;
@@ -3078,6 +3210,8 @@ evpl_rpc2_gss_client_create(
     size_t                       token_len = 0;
     int                          complete  = 0;
 
+    evpl_rpc2_assert_owner(conn->thread, evpl, "evpl_rpc2_gss_client_create");
+
     evpl_rpc2_abort_if(!provider || !provider->init,
                        "evpl_rpc2_gss_client_create: provider has no initiator");
 
@@ -3088,6 +3222,7 @@ evpl_rpc2_gss_client_create(
     gc->service      = service;
     gc->program      = program;
     gc->conn         = conn;
+    gc->thread       = conn->thread;
     gc->target       = target ? strdup(target) : NULL;
     gc->callback     = callback;
     gc->callback_arg = private_data;
@@ -3119,6 +3254,9 @@ evpl_rpc2_gss_client_destroy(
     if (!client) {
         return;
     }
+
+    evpl_rpc2_assert_owner(client->thread, evpl,
+                           "evpl_rpc2_gss_client_destroy");
 
     /* Best effort: tell the peer so it can drop its half now rather than at
      * expiry (RFC 2203 sec 5.4).  A DESTROY that never lands costs the peer a
@@ -3263,16 +3401,27 @@ evpl_rpc2_read_segment_callback(
 
     request->pending_reads--;
 
+    if (request->pending_reads == 0) {
+        /* Its last read is back; see evpl_rpc2_conn.reads_waiting.  The
+         * request holds the connection, so it is still allocated. */
+        request->conn->reads_waiting--;
+    }
+
     if (request->pending_reads == 0 && unlikely(request->read_status)) {
         /* Every read is back, so nothing still refers to this request.  The
-         * call's arguments are incomplete and it is not executed; RFC 8166
-         * sec 4.5.3: answer ERR_CHUNK, "no RPC-level reply is possible for
-         * that XID".  The same section notes such errors are typically fatal
-         * to the connection: on a real RC queue pair it is already in error
-         * and the answer is never delivered, so only send it on a connection
-         * that is not on its way out.  conn->closed is tested first so the
-         * bind is never touched once the connection has gone. */
-        if (!request->conn->closed && !evpl_bind_is_closing(request->bind)) {
+        * call's arguments are incomplete and it is not executed; RFC 8166
+        * sec 4.5.3: answer ERR_CHUNK, "no RPC-level reply is possible for
+        * that XID".  The same section notes such errors are typically fatal
+        * to the connection: on a real RC queue pair it is already in error
+        * and the answer is never delivered, so only send it on a connection
+        * that is not on its way out.  The connection state is tested first
+        * so the bind is never touched once the connection has gone.  It cannot
+        * be CLOSING here: the request counted in reads_waiting until
+        * just above, and the disconnect handler aborts while that count is
+        * non-zero, so the disconnect has not been processed yet.  The test
+        * is kept so this path never reads a bind that has been released. */
+        if (request->conn->state == EVPL_RPC2_CONN_OPEN &&
+            !evpl_bind_is_closing(request->bind)) {
             evpl_rpc2_debug("rpc2 could not read the call chunk of xid %u "
                             "(status %d); ERR_CHUNK",
                             request->xid, request->read_status);
@@ -3779,10 +3928,7 @@ evpl_rpc2_recv_msg(
             request->m_inflight = thread->m_inflight[EVPL_RPC2_ROLE_SERVER];
             prometheus_gauge_add(request->m_inflight, 1);
 
-            request->conn     = rpc2_conn;
-            request->conn_ref = 1;
-            rpc2_conn->server_requests++;
-            rpc2_conn->inflight++;
+            evpl_rpc2_conn_track_request(rpc2_conn, request);
             request->bind         = bind;
             request->xid          = deny_xid;
             request->encoding.xid = deny_xid;
@@ -3843,10 +3989,7 @@ evpl_rpc2_recv_msg(
             request->m_inflight = thread->m_inflight[EVPL_RPC2_ROLE_SERVER];
             prometheus_gauge_add(request->m_inflight, 1);
 
-            request->conn     = rpc2_conn;
-            request->conn_ref = 1;
-            rpc2_conn->server_requests++;
-            rpc2_conn->inflight++;
+            evpl_rpc2_conn_track_request(rpc2_conn, request);
             request->bind         = bind;
             request->xid          = rpc_msg.xid;
             request->encoding.xid = request->xid;
@@ -4073,6 +4216,10 @@ evpl_rpc2_recv_msg(
 
                 read_list = rdma_msg.rdma_body.rdma_msg.rdma_reads;
 
+                /* Counted until its last read is back; see
+                 * evpl_rpc2_conn.reads_waiting. */
+                rpc2_conn->reads_waiting++;
+
                 segment_offset = 0;
 
                 while (read_list) {
@@ -4242,6 +4389,12 @@ evpl_rpc2_event(
             if (rpc2_conn->server_binding) {
                 rpc2_conn->server_binding->active_connections--;
             }
+            /* The transport completes every RDMA read before it reports the
+             * disconnect, so no request here can still wait on its chunk.
+             * One that did would never end, and the connection would leak. */
+            evpl_rpc2_abort_if(rpc2_conn->reads_waiting,
+                               "rpc2 connection disconnected with %d server requests still waiting on RDMA reads",
+                               rpc2_conn->reads_waiting);
             DL_DELETE(rpc2_thread->conns, rpc2_conn);
             HASH_ITER(hh, rpc2_conn->pending_calls, rpc2_request, tmp)
             {
@@ -4267,11 +4420,19 @@ evpl_rpc2_event(
             evpl_rpc2_reasm_reset(evpl, rpc2_conn);
             /* Tear down any RPCSEC_GSS contexts established on this conn. */
             evpl_rpc2_gss_conn_cleanup(rpc2_conn->thread, rpc2_conn);
-            /* Calls still executing hold the connection; the last of them to
-             * end frees it (evpl_rpc2_request_free). */
-            rpc2_conn->closed = 1;
+            /* Calls still executing hold the connection, which is then
+             * CLOSING; the last of them to end frees it
+             * (evpl_rpc2_request_free).  The state stays OPEN through the
+             * notify callback above and changes only here, after it has
+             * returned: a request the handler ends inside the callback only
+             * decrements server_requests, and must not free a connection the
+             * handler is still using.  From CLOSING on, the bind is back on
+             * the free list, so every state test comes before any bind test. */
             if (rpc2_conn->server_requests == 0) {
                 evpl_free(rpc2_conn);
+            } else {
+                rpc2_conn->state = EVPL_RPC2_CONN_CLOSING;
+                DL_APPEND(rpc2_thread->closing, rpc2_conn);
             }
             break;
         case EVPL_NOTIFY_RECV_MSG:
@@ -4349,6 +4510,8 @@ evpl_rpc2_thread_init(
     thread = evpl_zalloc(sizeof(*thread));
 
     thread->evpl            = evpl;
+    thread->owner_thread    = evpl_current_thread();
+    thread->owner_spdk      = evpl_current_spdk_thread();
     thread->nprograms       = nprograms;
     thread->notify_callback = notify_callback;
     thread->private_data    = private_data;
@@ -4398,22 +4561,207 @@ evpl_rpc2_thread_init(
     return thread;
 } /* evpl_rpc2_thread_init */
 
+static void
+evpl_rpc2_drain_wake(
+    struct evpl *evpl,
+    void        *private_data)
+{
+    /* Nothing to do: the pass of the loop is the wakeup. */
+} /* evpl_rpc2_drain_wake */
+
+/* The drain runs the thread's event loop until every connection has been freed.
+ * Two timers on that loop bound and report it: a warning that names what the
+ * thread still holds, and the deadline, which aborts with the same account if
+ * the loop is still running when it fires.  The loop leaves only when
+ * `conns` and `closing` are both empty, so a deadline that fires while the
+ * loop runs finds something left: the loop tests both lists before every pass
+ * and runs timers before it processes any close.  Both timers are on the
+ * thread's own event loop, so on a virtual clock they fire when the test moves
+ * time. */
+
+/* How often the warning repeats once a drain has no deadline. */
+#define EVPL_RPC2_DRAIN_REPEAT_MS 60000
+
+/* How many held requests a report lists, one line each. */
+#define EVPL_RPC2_DRAIN_LIST_MAX  4
+
+struct evpl_rpc2_drain {
+    struct evpl_rpc2_thread *thread;
+    uint64_t                 deadline_ms;
+    struct evpl_timer        warn_timer;
+    struct evpl_timer        deadline_timer;
+};
+
+/* Server requests still in flight on the thread: on its connections, and on
+ * the CLOSING connections that have already left that list. */
+static int
+evpl_rpc2_thread_server_requests(struct evpl_rpc2_thread *thread)
+{
+    struct evpl_rpc2_conn *conn;
+    int                    n = 0;
+
+    DL_FOREACH(thread->conns, conn)
+    {
+        n += conn->server_requests;
+    }
+
+    DL_FOREACH(thread->closing, conn)
+    {
+        n += conn->server_requests;
+    }
+
+    return n;
+} /* evpl_rpc2_thread_server_requests */
+
+static void
+evpl_rpc2_drain_log_request(
+    struct evpl_rpc2_thread  *thread,
+    struct evpl_rpc2_request *request)
+{
+    uint64_t age_ms = prometheus_stopwatch_elapsed_ns(&request->timestamp) /
+        1000000;
+
+    /* request->program is NULL for a call that was denied before dispatch.
+     * Nothing here reads a connection's bind: a CLOSING connection's bind is
+     * already back on the free list. */
+    evpl_rpc2_error("rpc2 thread %d drain: held request xid %u "
+                    "program %u version %u procedure %u, %llu ms old",
+                    thread->id, request->xid,
+                    request->program ? request->program->program : 0,
+                    request->program ? request->program->version : 0,
+                    request->proc,
+                    (unsigned long long) age_ms);
+} /* evpl_rpc2_drain_log_request */
+
+/* One line of totals, then up to EVPL_RPC2_DRAIN_LIST_MAX held requests. */
+static void
+evpl_rpc2_drain_report(
+    struct evpl_rpc2_thread *thread,
+    const char              *what)
+{
+    struct evpl_rpc2_conn    *conn;
+    struct evpl_rpc2_request *request;
+    int                       nconns = 0, nclosing = 0, listed = 0;
+    int                       n = evpl_rpc2_thread_server_requests(thread);
+
+    DL_COUNT(thread->conns, conn, nconns);
+    DL_COUNT(thread->closing, conn, nclosing);
+
+    evpl_rpc2_error("rpc2 thread %d drain: %s: %d server requests in flight, "
+                    "%d open connections, %d closing connections",
+                    thread->id, what, n, nconns, nclosing);
+
+    DL_FOREACH(thread->conns, conn)
+    {
+        DL_FOREACH2(conn->request_list, request, conn_next)
+        {
+            if (listed++ < EVPL_RPC2_DRAIN_LIST_MAX) {
+                evpl_rpc2_drain_log_request(thread, request);
+            }
+        }
+    }
+
+    DL_FOREACH(thread->closing, conn)
+    {
+        DL_FOREACH2(conn->request_list, request, conn_next)
+        {
+            if (listed++ < EVPL_RPC2_DRAIN_LIST_MAX) {
+                evpl_rpc2_drain_log_request(thread, request);
+            }
+        }
+    }
+} /* evpl_rpc2_drain_report */
+
+static void
+evpl_rpc2_drain_warn(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct evpl_rpc2_drain *drain = container_of(timer, struct evpl_rpc2_drain,
+                                                 warn_timer);
+
+    if (drain->thread->conns || drain->thread->closing) {
+        evpl_rpc2_drain_report(drain->thread, "still draining");
+
+        /* With no deadline this is the only sign of a hang that can last
+         * forever, so it repeats, slowly. */
+        if (drain->deadline_ms >= EVPL_RPC2_DRAIN_MAX_MS) {
+            evpl_add_oneshot_timer(evpl, timer, evpl_rpc2_drain_warn,
+                                   EVPL_RPC2_DRAIN_REPEAT_MS * 1000);
+        }
+    }
+} /* evpl_rpc2_drain_warn */
+
+static void
+evpl_rpc2_drain_expired(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct evpl_rpc2_drain  *drain = container_of(timer, struct evpl_rpc2_drain,
+                                                  deadline_timer);
+    struct evpl_rpc2_thread *thread = drain->thread;
+
+    (void) evpl;
+
+    if (thread->conns || thread->closing) {
+        evpl_rpc2_drain_report(thread, "deadline passed");
+    }
+
+    evpl_rpc2_abort_if(thread->conns || thread->closing,
+                       "rpc2 thread %d drain: connections or requests still "
+                       "held after %llu ms",
+                       thread->id, (unsigned long long) drain->deadline_ms);
+} /* evpl_rpc2_drain_expired */
+
 SYMBOL_EXPORT void
-evpl_rpc2_thread_destroy(struct evpl_rpc2_thread *thread)
+evpl_rpc2_thread_destroy(
+    struct evpl_rpc2_thread *thread,
+    uint64_t                 drain_deadline_ms)
 {
     struct evpl_rpc2_msg     *msg;
     struct evpl_rpc2_request *request;
     struct evpl_rpc2_conn    *rpc2_conn;
+    struct evpl_rpc2_drain    drain = { .thread = thread, .deadline_ms = drain_deadline_ms };
     int                       role;
+
+    evpl_rpc2_abort_if(thread->servers,
+                       "rpc2 thread %d destroyed with a server still "
+                       "attached; call evpl_rpc2_server_detach for every "
+                       "server first", thread->id);
 
     DL_FOREACH(thread->conns, rpc2_conn)
     {
         evpl_close(thread->evpl, rpc2_conn->bind);
     }
 
-    while (thread->conns) {
+    evpl_deferral_init(&thread->drain_wake, evpl_rpc2_drain_wake, thread);
+    thread->draining = 1;
+
+    /* The warning is armed only for a deadline longer than it. */
+    if (drain_deadline_ms > EVPL_RPC2_DRAIN_WARN_MS) {
+        evpl_add_oneshot_timer(thread->evpl, &drain.warn_timer,
+                               evpl_rpc2_drain_warn,
+                               EVPL_RPC2_DRAIN_WARN_MS * 1000);
+    }
+
+    if (drain_deadline_ms < EVPL_RPC2_DRAIN_MAX_MS) {
+        evpl_add_oneshot_timer(thread->evpl, &drain.deadline_timer,
+                               evpl_rpc2_drain_expired,
+                               drain_deadline_ms * 1000);
+    }
+
+    /* Keep the loop running so that the application can end the requests it
+     * holds; their replies are dropped, as the connections are closing.  A
+     * connection leaves `conns` when it disconnects and `closing` when its last
+     * request ends; the thread is freed only when both are empty. */
+    while (thread->conns || thread->closing) {
         evpl_continue(thread->evpl);
     }
+
+    thread->draining = 0;
+    evpl_remove_deferral(thread->evpl, &thread->drain_wake);
+    evpl_remove_timer(thread->evpl, &drain.warn_timer);
+    evpl_remove_timer(thread->evpl, &drain.deadline_timer);
 
     while (thread->free_msg) {
         msg = thread->free_msg;
@@ -4558,6 +4906,30 @@ evpl_rpc2_server_attach(
 
 } /* evpl_rpc2_attach */
 
+/* A connection accepted through `server_binding` stops pointing at it.  The
+ * binding's histogram instances are freed with it, and an in-flight request
+ * holds one in request->metric, which the reply path samples, so every such
+ * request forgets it first.  A request that ends without a metric is simply
+ * not sampled. */
+static void
+evpl_rpc2_conn_detach_binding(
+    struct evpl_rpc2_conn           *conn,
+    struct evpl_rpc2_server_binding *server_binding)
+{
+    struct evpl_rpc2_request *request;
+
+    if (conn->server_binding != server_binding) {
+        return;
+    }
+
+    DL_FOREACH2(conn->request_list, request, conn_next)
+    {
+        request->metric = NULL;
+    }
+
+    conn->server_binding = NULL;
+} /* evpl_rpc2_conn_detach_binding */
+
 SYMBOL_EXPORT void
 evpl_rpc2_server_detach(
     struct evpl_rpc2_thread *thread,
@@ -4586,9 +4958,12 @@ evpl_rpc2_server_detach(
      * below, so cut that link first. */
     DL_FOREACH(thread->conns, conn)
     {
-        if (conn->server_binding == server_binding) {
-            conn->server_binding = NULL;
-        }
+        evpl_rpc2_conn_detach_binding(conn, server_binding);
+    }
+
+    DL_FOREACH(thread->closing, conn)
+    {
+        evpl_rpc2_conn_detach_binding(conn, server_binding);
     }
 
     for (i = 0; i < server->nprograms; i++) {
@@ -4639,6 +5014,10 @@ evpl_rpc2_client_connect(
     struct evpl_rpc2_conn *conn;
     int                    i;
 
+    evpl_rpc2_abort_if(thread->draining,
+                       "evpl_rpc2_client_connect on rpc2 thread %d while it "
+                       "is being destroyed", thread->id);
+
     conn = evpl_zalloc(sizeof(*conn));
 
     conn->thread         = thread;
@@ -4682,8 +5061,17 @@ evpl_rpc2_client_disconnect(
     struct evpl_rpc2_thread *thread,
     struct evpl_rpc2_conn   *conn)
 {
+    evpl_rpc2_assert_owner(conn->thread, thread->evpl,
+                           "evpl_rpc2_client_disconnect");
+
+    /* A CLOSING connection's bind is already released and may belong to
+     * another connection by now, so there is nothing to close. */
+    if (conn->state != EVPL_RPC2_CONN_OPEN) {
+        return;
+    }
+
     evpl_close(thread->evpl, conn->bind);
-} /* evpl_rpc2_client_destroy */
+} /* evpl_rpc2_client_disconnect */
 
 static int
 evpl_rpc2_call_full(
@@ -4836,6 +5224,8 @@ evpl_rpc2_call_full(
     int                          pay_length = req_length - program->reserve;
     int                          total_length;
     int                          rdma = conn->rdma;
+
+    evpl_rpc2_assert_owner(thread, evpl, "evpl_rpc2_call");
 
     /* Allocate request for the exchange */
     request = evpl_rpc2_request_alloc(thread);
@@ -5197,18 +5587,23 @@ evpl_rpc2_conn_set_private_data(
     struct evpl_rpc2_conn *conn,
     void                  *private_data)
 {
+    evpl_rpc2_assert_owner(conn->thread, NULL,
+                           "evpl_rpc2_conn_set_private_data");
     conn->private_data = private_data;
 } /* evpl_rpc2_conn_set_private_data */
 
 SYMBOL_EXPORT void *
 evpl_rpc2_conn_get_private_data(struct evpl_rpc2_conn *conn)
 {
+    evpl_rpc2_assert_owner(conn->thread, NULL,
+                           "evpl_rpc2_conn_get_private_data");
     return conn->private_data;
 } /* evpl_rpc2_conn_get_private_data */
 
 SYMBOL_EXPORT uint32_t
 evpl_rpc2_conn_get_next_xid(struct evpl_rpc2_conn *conn)
 {
+    evpl_rpc2_assert_owner(conn->thread, NULL, "evpl_rpc2_conn_get_next_xid");
     return conn->next_xid;
 } /* evpl_rpc2_conn_get_next_xid */
 
@@ -5217,6 +5612,7 @@ evpl_rpc2_conn_set_next_xid(
     struct evpl_rpc2_conn *conn,
     uint32_t               xid)
 {
+    evpl_rpc2_assert_owner(conn->thread, NULL, "evpl_rpc2_conn_set_next_xid");
     conn->next_xid = xid;
 } /* evpl_rpc2_conn_set_next_xid */
 
@@ -5227,8 +5623,7 @@ evpl_rpc2_discard_request(
 {
     struct evpl_rpc2_request *request = evpl_rpc2_request_from_encoding(encoding);
 
-    evpl_rpc2_abort_if(request->thread->evpl != evpl,
-                       "rpc2 request discarded off the thread that received it");
+    evpl_rpc2_assert_owner(request->thread, evpl, "evpl_rpc2_discard_request");
 
     /* The same teardown a sent reply ends in (evpl_rpc2_dispatch_reply), minus
      * the send: chunks, message, dbuf and verifier go back, and the in-flight
@@ -5247,6 +5642,8 @@ evpl_rpc2_visit_connections(
     struct evpl_rpc2_conn *conn;
     unsigned int           scanned = 0;
     int                    i;
+
+    evpl_rpc2_assert_owner(thread, NULL, "evpl_rpc2_visit_connections");
 
     *truncated = 0;
 
@@ -5302,6 +5699,8 @@ evpl_rpc2_server_connection_count(
     struct evpl_rpc2_server_binding *binding;
     unsigned int                     count = 0;
 
+    evpl_rpc2_assert_owner(thread, NULL, "evpl_rpc2_server_connection_count");
+
     DL_FOREACH(thread->servers, binding)
     {
         if (binding->server == server) {
@@ -5315,6 +5714,8 @@ evpl_rpc2_server_connection_count(
 SYMBOL_EXPORT uint64_t
 evpl_rpc2_conn_get_application_tag(struct evpl_rpc2_conn *conn)
 {
+    evpl_rpc2_assert_owner(conn->thread, NULL,
+                           "evpl_rpc2_conn_get_application_tag");
     return conn->application_tag;
 } /* evpl_rpc2_conn_get_application_tag */
 
@@ -5323,5 +5724,7 @@ evpl_rpc2_conn_set_application_tag(
     struct evpl_rpc2_conn *conn,
     uint64_t               tag)
 {
+    evpl_rpc2_assert_owner(conn->thread, NULL,
+                           "evpl_rpc2_conn_set_application_tag");
     conn->application_tag = tag;
 } /* evpl_rpc2_conn_set_application_tag */

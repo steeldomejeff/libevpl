@@ -97,6 +97,22 @@ macro(unit_test_rpc2_instance_args inst_name protocol port bin_name)
     endforeach()
 endmacro()
 
+# As unit_test_rpc2_instance_named, but the instance carries extra arguments
+# and so needs a name of its own -- one binary driven several ways over a
+# name-addressed transport, where a bare per-protocol name would collide.
+macro(unit_test_rpc2_instance_named_args inst_name protocol bin_name)
+    foreach(mech ${EVPL_MECHANISMS})
+        set(_test libevpl/rpc2/${inst_name}_${protocol}_${mech})
+
+        add_test(NAME ${_test}
+                 COMMAND ${RPC2_TEST_EXE_${bin_name}} -r ${protocol} -p 0 ${ARGN})
+
+        set_tests_properties(${_test} PROPERTIES
+            ENVIRONMENT "TEST_FILE=${RPC2_TEST_SRC_${bin_name}};EVPL_TEST_CORE_MECH=${mech};EVPL_TEST_SOCKET_DIR=${EVPL_TEST_SOCKET_DIR}"
+            TIMEOUT 30)
+    endforeach()
+endmacro()
+
 # As unit_test_rpc2_instance, but for a transport that names its peer rather
 # than addressing it -- AF_UNIX or inproc.  Neither contends for a port, so
 # neither needs a network namespace or the shared "evpl_net" lock, and both run
@@ -172,11 +188,13 @@ unit_test_rpc2(client_xid hello_world.x client_xid.c)
 unit_test_rpc2(server_discard hello_world.x server_discard.c)
 unit_test_rpc2(server_late_reply hello_world.x server_late_reply.c)
 unit_test_rpc2(server_request_end hello_world.x server_request_end.c)
+unit_test_rpc2(server_conn_closing hello_world.x server_conn_closing.c)
 unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
 
 # The queue depth series is named by thread and shared by the contexts on it.
 unit_test(rpc2 queue_depth_names queue_depth_names.c)
 target_link_libraries(rpc2_queue_depth_names evpl_rpc2)
+unit_test_rpc2(server_read_disconnect rdma_ddp.x server_read_disconnect.c)
 
 # Client-side RPCSEC_GSS.  Needs a real mechanism -- the whole point is that
 # the initiator and the acceptor are not the same few lines of test code -- so
@@ -201,6 +219,7 @@ unit_test_rpc2_instance(client_xid STREAM_SOCKET_TCP 8104)
 unit_test_rpc2_instance(server_discard STREAM_SOCKET_TCP 8105)
 unit_test_rpc2_instance(server_late_reply STREAM_SOCKET_TCP 8108)
 unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
+unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
 
 # One instance per service: the credential and verifier are common to all
@@ -218,6 +237,28 @@ endif()
 unit_test_rpc2_instance(hello_world DATAGRAM_TCP_RDMA 8200)
 unit_test_rpc2_instance(builtin_bool DATAGRAM_TCP_RDMA 8201)
 unit_test_rpc2_instance(rdma_ddp DATAGRAM_TCP_RDMA 8202)
+
+# A client that disconnects while the server reads its calls' chunks.  The
+# TCP-emulated instance runs anywhere; the RDMA CM one needs Soft-RoCE or a
+# device and runs in the RDMA lane, where -c also requires that the
+# disconnect cut a read short.
+unit_test_rpc2_instance(server_read_disconnect DATAGRAM_TCP_RDMA 8206)
+if(HAVE_RDMACM AND EVPL_RDMA_TEST_IP)
+    # Not unit_test_rpc2_instance: that runs every EVPL_MECHANISMS value inside
+    # a network namespace, but this instance has a single mechanism and needs
+    # the soft-RoCE address, which belongs to the host namespace.  The other
+    # rdma-label tests (src/core/rdmacm/tests) likewise run without netns.
+    # Most take -a ${EVPL_RDMA_TEST_IP} and use TIMEOUT 120, the RDMA lane's
+    # allowance for connection setup over Soft-RoCE; receive_error,
+    # dgram_resize and close_pending take no -a and read the address from the
+    # environment; their timeouts are 20, 20 and 60.
+    add_test(NAME libevpl/rpc2/server_read_disconnect_DATAGRAM_RDMACM_RC
+             COMMAND $<TARGET_FILE:evpl_rpc2_server_read_disconnect>
+                     -r DATAGRAM_RDMACM_RC -p 8207 -a ${EVPL_RDMA_TEST_IP} -c)
+    set_tests_properties(libevpl/rpc2/server_read_disconnect_DATAGRAM_RDMACM_RC
+        PROPERTIES LABELS rdma RESOURCE_LOCK evpl_net TIMEOUT 120
+        ENVIRONMENT "TEST_FILE=${RPC2_TEST_SRC_server_read_disconnect};EVPL_TEST_RDMA_IP=${EVPL_RDMA_TEST_IP}")
+endif()
 
 # AF_UNIX.  rpc2 is transport-agnostic above the bind, so these mirror the
 # STREAM_SOCKET_TCP set exactly; rdma_ddp is included for the same reason it is
@@ -250,6 +291,123 @@ unit_test_rpc2_instance_named(client_xid STREAM_INPROC)
 unit_test_rpc2_instance_named(server_discard STREAM_INPROC)
 unit_test_rpc2_instance_named(server_late_reply STREAM_INPROC)
 unit_test_rpc2_instance_named(server_request_end STREAM_INPROC)
+unit_test_rpc2_instance_named(server_conn_closing STREAM_INPROC)
+
+# Cross-thread calls abort.  Each mode forks a child that calls one API from a
+# second thread, so POSIX only; passes on the abort message naming the API.
+# Each entry is <mode>:<API name as printed in the abort message>.
+if(NOT WIN32)
+unit_test_rpc2(conn_owner_assert hello_world.x conn_owner_assert.c)
+
+foreach(mode_api send_reply:evpl_rpc2_send_reply
+                 discard:evpl_rpc2_discard_request
+                 call:evpl_rpc2_call
+                 client_disconnect:evpl_rpc2_client_disconnect
+                 get_private_data:evpl_rpc2_conn_get_private_data
+                 set_private_data:evpl_rpc2_conn_set_private_data
+                 get_next_xid:evpl_rpc2_conn_get_next_xid
+                 set_next_xid:evpl_rpc2_conn_set_next_xid
+                 gss_client_create:evpl_rpc2_gss_client_create
+                 visit_connections:evpl_rpc2_visit_connections
+                 server_connection_count:evpl_rpc2_server_connection_count
+                 get_application_tag:evpl_rpc2_conn_get_application_tag
+                 set_application_tag:evpl_rpc2_conn_set_application_tag)
+    string(REPLACE ":" ";" _parts ${mode_api})
+    list(GET _parts 0 mode)
+    list(GET _parts 1 api)
+    unit_test_rpc2_instance_named_args(conn_owner_${mode} STREAM_INPROC
+                                       conn_owner_assert -m ${mode})
+    foreach(mech ${EVPL_MECHANISMS})
+        set_tests_properties(libevpl/rpc2/conn_owner_${mode}_STREAM_INPROC_${mech}
+            PROPERTIES PASS_REGULAR_EXPRESSION "${api} called off the owner thread"
+                       FAIL_REGULAR_EXPRESSION "FAIL:|no abort")
+    endforeach()
+endforeach()
+
+foreach(mode_api wrong_evpl_send_reply:evpl_rpc2_send_reply
+                 wrong_evpl_discard:evpl_rpc2_discard_request)
+    string(REPLACE ":" ";" _parts ${mode_api})
+    list(GET _parts 0 mode)
+    list(GET _parts 1 api)
+    unit_test_rpc2_instance_named_args(conn_owner_${mode} STREAM_INPROC
+                                       conn_owner_assert -m ${mode})
+    foreach(mech ${EVPL_MECHANISMS})
+        set_tests_properties(libevpl/rpc2/conn_owner_${mode}_STREAM_INPROC_${mech}
+            PROPERTIES PASS_REGULAR_EXPRESSION
+                       "${api} called with an evpl that does not own the connection"
+                       FAIL_REGULAR_EXPRESSION "FAIL:|no abort")
+    endforeach()
+endforeach()
+endif()
+
+# Thread destroy with requests in flight.  The modes that expect an abort fork
+# a child, so they are POSIX only; the others run everywhere.  warn, quiet,
+# nolimit, nolimit_wrap and nolimit_repeat run on the virtual clock, so they
+# take no real time; they and the death tests use the name-addressed
+# in-process transport, which needs no port or namespace.
+unit_test_rpc2(server_shutdown_drain hello_world.x server_shutdown_drain.c)
+# detach_metric and two_servers register their own prometheus series.
+target_link_libraries(evpl_rpc2_server_shutdown_drain prometheus-c)
+
+unit_test_rpc2_instance_args(shutdown_drain_t60 STREAM_SOCKET_TCP 8121
+                             server_shutdown_drain -m t60)
+unit_test_rpc2_instance_named_args(shutdown_drain_t60 STREAM_INPROC
+                                   server_shutdown_drain -m t60)
+unit_test_rpc2_instance_named_args(shutdown_drain_t60 DATAGRAM_INPROC
+                                   server_shutdown_drain -m t60)
+unit_test_rpc2_instance_args(shutdown_drain_t60 DATAGRAM_TCP_RDMA 8208
+                             server_shutdown_drain -m t60)
+foreach(drain_mode warn nolimit nolimit_wrap nolimit_repeat quiet
+                   detach_metric mixed two_servers zero_idle)
+    unit_test_rpc2_instance_named_args(shutdown_drain_${drain_mode}
+                                       STREAM_INPROC server_shutdown_drain
+                                       -m ${drain_mode})
+endforeach()
+unit_test_rpc2_instance_named_args(shutdown_drain_quiet DATAGRAM_INPROC
+                                   server_shutdown_drain -m quiet)
+unit_test_rpc2_instance_named_args(shutdown_drain_mixed DATAGRAM_INPROC
+                                   server_shutdown_drain -m mixed)
+
+if(NOT WIN32)
+# Each death test passes only on its abort message and fails on "FAIL:" (the
+# child did not die of SIGABRT) or "no abort".  The abort message is the proof
+# of the abort: a log line of the same words would leave the child waiting for
+# its alarm, which the FAIL line reports.
+#
+# A mode whose abort comes before the drain starts, connect_in_drain and
+# attached, passes extra FAIL alternatives that name the drain's own messages.
+# If the abort it tests were softened to a log line, the drain would still
+# abort on its deadline and the child would still die of SIGABRT; only a
+# message the mode must never print tells the two apart.  The other death
+# modes pass on those messages, so they cannot share the alternatives.
+macro(shutdown_drain_death drain_mode message)
+    foreach(protocol STREAM_INPROC DATAGRAM_INPROC)
+        unit_test_rpc2_instance_named_args(shutdown_drain_${drain_mode}
+                                           ${protocol} server_shutdown_drain
+                                           -m ${drain_mode})
+        foreach(mech ${EVPL_MECHANISMS})
+            set_tests_properties(libevpl/rpc2/shutdown_drain_${drain_mode}_${protocol}_${mech}
+                PROPERTIES
+                PASS_REGULAR_EXPRESSION "${message}"
+                FAIL_REGULAR_EXPRESSION
+                    "still draining|FAIL:|no abort${ARGN}")
+        endforeach()
+    endforeach()
+endmacro()
+
+shutdown_drain_death(deadline
+    "rpc2 thread [0-9]+ drain: connections or requests still held after 100 ms")
+shutdown_drain_death(zero_held
+    "rpc2 thread [0-9]+ drain: deadline passed: [1-9][0-9]* server requests in flight")
+shutdown_drain_death(idle_conn
+    "rpc2 thread [0-9]+ drain: deadline passed: 0 server requests in flight, [1-9][0-9]* open connections")
+shutdown_drain_death(connect_in_drain
+    "evpl_rpc2_client_connect on rpc2 thread [0-9]+ while it is being destroyed"
+    "|still held|deadline passed")
+shutdown_drain_death(attached
+    "rpc2 thread [0-9]+ destroyed with a server still attached"
+    "|still held|deadline passed")
+endif()
 unit_test_rpc2_instance_named(server_inspect STREAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool STREAM_INPROC)
 unit_test_rpc2_instance_named(rdma_ddp STREAM_INPROC)
