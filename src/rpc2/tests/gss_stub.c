@@ -399,6 +399,56 @@ gss_stub_accept(
     return 0;
 } /* gss_stub_accept */
 
+/* Successful get_mic and wrap calls, so a test can tell whether the server
+ * signed or sealed a reply it was never going to send. */
+static _Atomic uint64_t gss_stub_mics;
+static _Atomic uint64_t gss_stub_wraps;
+
+uint64_t
+gss_stub_mic_count(void)
+{
+    return atomic_load(&gss_stub_mics);
+} /* gss_stub_mic_count */
+
+uint64_t
+gss_stub_wrap_count(void)
+{
+    return atomic_load(&gss_stub_wraps);
+} /* gss_stub_wrap_count */
+
+static int              gss_stub_acceptor_name_failing;
+static _Atomic uint64_t gss_stub_acceptor_name_calls;
+
+uint64_t
+gss_stub_acceptor_name_count(void)
+{
+    return atomic_load(&gss_stub_acceptor_name_calls);
+} /* gss_stub_acceptor_name_count */
+
+void
+gss_stub_set_acceptor_name_fails(int fails)
+{
+    gss_stub_acceptor_name_failing = fails;
+} /* gss_stub_set_acceptor_name_fails */
+
+static int
+gss_stub_acceptor_name(
+    void  *provider_arg,
+    void  *gss_ctx,
+    char  *acceptor,
+    size_t acceptor_sz)
+{
+    (void) provider_arg;
+    (void) gss_ctx;
+
+    atomic_fetch_add(&gss_stub_acceptor_name_calls, 1);
+    if (gss_stub_acceptor_name_failing) {
+        return -1;
+    }
+    snprintf(acceptor, acceptor_sz, "stub-acceptor@LIBEVPL.TEST");
+    return 0;
+} /* gss_stub_acceptor_name */
+
 static int
 gss_stub_get_mic_impl(
     void       *provider_arg,
@@ -424,6 +474,7 @@ gss_stub_get_mic_impl(
             memset(out, 0xa5, GSS_STUB_MIC_HUGE_LEN);
             *mic     = out;
             *mic_len = GSS_STUB_MIC_HUGE_LEN;
+            atomic_fetch_add(&gss_stub_mics, 1);
             return 0;
         }
     }
@@ -437,6 +488,7 @@ gss_stub_get_mic_impl(
     gss_stub_mic(msg, msg_len, out);
     *mic     = out;
     *mic_len = GSS_STUB_MIC_LEN;
+    atomic_fetch_add(&gss_stub_mics, 1);
     return 0;
 } /* gss_stub_get_mic */
 
@@ -491,6 +543,7 @@ gss_stub_wrap_impl(
     }
 
     *r_out_len = len;
+    atomic_fetch_add(&gss_stub_wraps, 1);
     return 0;
 } /* gss_stub_wrap */
 
@@ -658,13 +711,14 @@ gss_stub_destroy(
 } /* gss_stub_destroy */
 
 static const struct evpl_rpc2_gss_provider gss_stub_vtable = {
-    .accept       = gss_stub_accept,
-    .get_mic      = gss_stub_get_mic,
-    .verify_mic   = gss_stub_verify_mic,
-    .wrap         = gss_stub_wrap,
-    .unwrap       = gss_stub_unwrap,
-    .context_time = gss_stub_context_time,
-    .destroy      = gss_stub_destroy,
+    .accept        = gss_stub_accept,
+    .get_mic       = gss_stub_get_mic,
+    .verify_mic    = gss_stub_verify_mic,
+    .wrap          = gss_stub_wrap,
+    .unwrap        = gss_stub_unwrap,
+    .context_time  = gss_stub_context_time,
+    .destroy       = gss_stub_destroy,
+    .acceptor_name = gss_stub_acceptor_name,
 };
 
 /* The same provider without the optional context_time callback. */
@@ -682,6 +736,23 @@ gss_stub_provider_without_lifetime(void)
 {
     return &gss_stub_vtable_nolife;
 } /* gss_stub_provider_without_lifetime */
+
+/* The same provider without the optional acceptor_name callback. */
+static const struct evpl_rpc2_gss_provider gss_stub_vtable_noacceptor = {
+    .accept       = gss_stub_accept,
+    .get_mic      = gss_stub_get_mic,
+    .verify_mic   = gss_stub_verify_mic,
+    .wrap         = gss_stub_wrap,
+    .unwrap       = gss_stub_unwrap,
+    .context_time = gss_stub_context_time,
+    .destroy      = gss_stub_destroy,
+};
+
+const struct evpl_rpc2_gss_provider *
+gss_stub_provider_without_acceptor_name(void)
+{
+    return &gss_stub_vtable_noacceptor;
+} /* gss_stub_provider_without_acceptor_name */
 
 const struct evpl_rpc2_gss_provider *
 gss_stub_provider(void)

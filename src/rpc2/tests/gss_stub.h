@@ -79,9 +79,25 @@ void
 gss_stub_set_context_time_fails(
     int fails);
 
+/* Make the stub's acceptor_name() fail (nonzero) or work (0, the default). */
+void
+gss_stub_set_acceptor_name_fails(
+    int fails);
+
+/* Number of times the server has called the stub's acceptor_name() since
+ * the process started.  Safe to read from any thread. */
+uint64_t
+gss_stub_acceptor_name_count(
+    void);
+
 /* The stub provider without the optional context_time callback. */
 const struct evpl_rpc2_gss_provider *
 gss_stub_provider_without_lifetime(
+    void);
+
+/* The stub provider without the optional acceptor_name callback. */
+const struct evpl_rpc2_gss_provider *
+gss_stub_provider_without_acceptor_name(
     void);
 
 /* Number of times the server has called the provider's destroy() since the
@@ -135,6 +151,16 @@ gss_stub_same_context_overlaps(
 
 uint64_t
 gss_stub_destroyed_while_busy(
+    void);
+
+/* How many MICs the provider has signed and how many replies it has sealed,
+ * counting only calls that succeeded. */
+uint64_t
+gss_stub_mic_count(
+    void);
+
+uint64_t
+gss_stub_wrap_count(
     void);
 
 /* Independent of set_behaviour so a case can steer sealing without disturbing
